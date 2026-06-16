@@ -58,12 +58,25 @@ function registerIpc(mainWindow) {
   const queue = createQueue()
   loadQueue(queue)
   let store = null
-  let isRunning = false
+  // Re-entrancy guard for the processNext while-loop. Prevents a second
+  // loop from spinning up if queue:add fires while an existing loop is
+  // already iterating (the existing loop picks up the new job on its
+  // next iteration).
+  let loopActive = false
   // Tracks whether the user has clicked Convert at least once in this session.
   // Once true, adding more SWFs auto-resumes processing instead of waiting
   // for another Convert click — matches user expectation that files dropped
   // into a running queue should just keep going.
   let conversionStarted = false
+  let pendingSettingsOnce = null
+
+  function kickProcessing() {
+    if (loopActive || queue.isPaused() || !queue.nextPending()) return
+    processNext().catch(err => {
+      console.error('[ipc] processNext error:', err)
+      loopActive = false
+    })
+  }
 
   // Lazy-init store (async ESM import)
   async function ensureStore() {
@@ -124,13 +137,7 @@ function registerIpc(mainWindow) {
     // If a conversion was already kicked off in this session, auto-resume
     // processing for the newly added files. Without this, files added after
     // the queue drained sit forever waiting for another Convert click.
-    if (conversionStarted && !isRunning && !queue.isPaused() && queue.nextPending()) {
-      isRunning = true
-      processNext().catch(err => {
-        console.error('[ipc] processNext (auto-resume) error:', err)
-        isRunning = false
-      })
-    }
+    if (conversionStarted) kickProcessing()
     return updated
   })
 
@@ -158,16 +165,16 @@ function registerIpc(mainWindow) {
     return updated
   })
   ipcMain.handle('queue:pause',     ()       => { queue.pause() })
-  ipcMain.handle('queue:resume',    ()       => { queue.resume(); processNext() })
+  ipcMain.handle('queue:resume',    ()       => { queue.resume(); kickProcessing() })
 
   // ── Conversion ────────────────────────────────────
   ipcMain.handle('convert:start', async (_, { settings } = {}) => {
     conversionStarted = true
-    isRunning = true
-    processNext(settings).catch(err => {
-      console.error('[ipc] processNext error:', err)
-      isRunning = false
-    })
+    // settings (when provided) are stashed for the next iteration only;
+    // subsequent iterations re-read from the settings store so updates
+    // made mid-batch take effect.
+    pendingSettingsOnce = settings
+    kickProcessing()
   })
 
   ipcMain.handle('convert:startMerge', async (_, { jobs, outputFolder, outputName, settings }) => {
@@ -219,52 +226,68 @@ function registerIpc(mainWindow) {
 
   ipcMain.handle('shell:openPath', (_, p) => shell.openPath(p))
 
-  async function processNext(settings) {
-    if (queue.isPaused() || !isRunning) return
-    const job = queue.nextPending()
-    if (!job) { isRunning = false; return }
-
-    const s = await ensureStore()
-    const currentSettings = settings ?? s.getSettings()
-
-    queue.updateStatus(job.id, 'converting', { progress: 0 })
-    mainWindow.webContents.send('queue:updated', queue.getJobs())
-
-    const jobStartTime = Date.now()
+  // Single-loop queue runner. All per-job failures are caught INSIDE the
+  // loop so a thrown error can never leak out and leave loopActive stuck
+  // at true (which used to silently block auto-resume after one bad job).
+  async function processNext() {
+    if (loopActive) return
+    loopActive = true
     try {
-      const { convertJob } = await getConverter()
-      const BINARIES = getBinaries()
-      const result = await convertJob(
-        { ...job, ...currentSettings },
-        {
-          swivelPath: BINARIES.swivel,
-          ffmpegPath: BINARIES.ffmpeg,
-          onProgress: ({ stage, progress }) => {
-            queue.updateStatus(job.id, 'converting', { progress, stage })
-            mainWindow.webContents.send('queue:updated', queue.getJobs())
-          },
-        }
-      )
-      queue.updateStatus(job.id, 'done', { outPath: result.outPath, outputSize: result.outputSize })
-      await s.addHistory({
-        id:         job.id,
-        filename:   path.basename(job.filePath),
-        date:       new Date().toISOString(),
-        filePath:   job.filePath,
-        inputSize:  fs.statSync(job.filePath).size,
-        outputSize: result.outputSize,
-        duration:   Date.now() - jobStartTime,
-        outPath:    result.outPath,
-      })
-      if (currentSettings?.openFolderWhenDone) {
-        shell.openPath(currentSettings.outputFolder)
-      }
-    } catch (err) {
-      queue.updateStatus(job.id, 'error', { error: err.message })
-    }
+      while (!queue.isPaused()) {
+        const job = queue.nextPending()
+        if (!job) break
 
-    mainWindow.webContents.send('queue:updated', queue.getJobs())
-    processNext(settings)
+        // pendingSettingsOnce is consumed once (from a fresh convert:start
+        // call); after that, fall back to the persisted store so settings
+        // edits made mid-batch take effect on the next iteration.
+        const s = await ensureStore()
+        const currentSettings = pendingSettingsOnce ?? s.getSettings()
+        pendingSettingsOnce = null
+
+        queue.updateStatus(job.id, 'converting', { progress: 0 })
+        mainWindow.webContents.send('queue:updated', queue.getJobs())
+
+        const jobStartTime = Date.now()
+        try {
+          const { convertJob } = await getConverter()
+          const BINARIES = getBinaries()
+          const result = await convertJob(
+            { ...job, ...currentSettings },
+            {
+              swivelPath: BINARIES.swivel,
+              ffmpegPath: BINARIES.ffmpeg,
+              onProgress: ({ stage, progress }) => {
+                queue.updateStatus(job.id, 'converting', { progress, stage })
+                mainWindow.webContents.send('queue:updated', queue.getJobs())
+              },
+            }
+          )
+          queue.updateStatus(job.id, 'done', { outPath: result.outPath, outputSize: result.outputSize })
+          try {
+            await s.addHistory({
+              id:         job.id,
+              filename:   path.basename(job.filePath),
+              date:       new Date().toISOString(),
+              filePath:   job.filePath,
+              inputSize:  fs.statSync(job.filePath).size,
+              outputSize: result.outputSize,
+              duration:   Date.now() - jobStartTime,
+              outPath:    result.outPath,
+            })
+          } catch (_) { /* history write failure must not stop the queue */ }
+          if (currentSettings?.openFolderWhenDone) {
+            try { shell.openPath(currentSettings.outputFolder) } catch (_) {}
+          }
+        } catch (err) {
+          queue.updateStatus(job.id, 'error', { error: err.message })
+        }
+
+        mainWindow.webContents.send('queue:updated', queue.getJobs())
+      }
+    } finally {
+      // Always release the re-entrancy lock, even on unhandled errors.
+      loopActive = false
+    }
   }
 }
 

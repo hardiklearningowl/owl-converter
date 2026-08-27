@@ -32,9 +32,3 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx electron-builder --win --publish always
-
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: OwlConverter-installer
-          path: release/*.exe
